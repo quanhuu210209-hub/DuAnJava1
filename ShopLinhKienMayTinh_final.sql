@@ -1,4 +1,4 @@
-
+﻿
 
 
 /* =====================================================================
@@ -82,12 +82,13 @@ CREATE TABLE dbo.CustomerAddresses (
     AddressID     INT IDENTITY(1,1) CONSTRAINT PK_CustomerAddresses PRIMARY KEY,
     CustomerID    INT           NOT NULL CONSTRAINT FK_Addr_Customers REFERENCES dbo.Customers(CustomerID) ON DELETE CASCADE,
     ReceiverName  NVARCHAR(100) NOT NULL,
-    ReceiverPhone VARCHAR(20)   NOT NULL,
-    Province      NVARCHAR(100) NOT NULL,
-    District      NVARCHAR(100) NOT NULL,
+    Phone         VARCHAR(20)   NOT NULL,
+    Province      NVARCHAR(100) NULL,
+    District      NVARCHAR(100) NULL,
     Ward          NVARCHAR(100) NULL,
-    AddressLine   NVARCHAR(250) NOT NULL,
-    IsDefault     BIT           NOT NULL CONSTRAINT DF_Addr_Default DEFAULT 0
+    AddressLine   NVARCHAR(300) NOT NULL,
+    IsDefault     BIT           NOT NULL CONSTRAINT DF_Addr_Default DEFAULT 0,
+    CreatedAt     DATETIME2(0)  NOT NULL CONSTRAINT DF_Addr_Created DEFAULT SYSDATETIME()
 );
 -- Mỗi khách chỉ có 1 địa chỉ mặc định
 CREATE UNIQUE INDEX UX_Addr_OneDefault ON dbo.CustomerAddresses(CustomerID) WHERE IsDefault = 1;
@@ -228,7 +229,7 @@ GO
 -- Phương thức thanh toán, cấu hình bởi Admin (STT 6, 33)
 CREATE TABLE dbo.PaymentMethods (
     PaymentMethodID INT IDENTITY(1,1) CONSTRAINT PK_PaymentMethods PRIMARY KEY,
-    MethodCode      VARCHAR(20)  NOT NULL CONSTRAINT UQ_PM_Code UNIQUE,   -- CASH, TRANSFER, QR
+    MethodCode      VARCHAR(20)  NOT NULL CONSTRAINT UQ_PM_Code UNIQUE,   -- CASH, QR
     MethodName      NVARCHAR(100) NOT NULL,
     IsActive        BIT NOT NULL CONSTRAINT DF_PM_Active DEFAULT 1
 );
@@ -366,19 +367,20 @@ CREATE TABLE dbo.WarrantyRequestImages (
 );
 GO
 
--- Đánh giá sản phẩm: chỉ người đã mua, mỗi dòng hàng đánh giá 1 lần (STT 12)
+-- Đánh giá sản phẩm: chỉ người đã mua, mỗi khách đánh giá 1 lần cho mỗi sản phẩm (STT 12)
 CREATE TABLE dbo.Reviews (
     ReviewID      INT IDENTITY(1,1) CONSTRAINT PK_Reviews PRIMARY KEY,
     ProductID     INT NOT NULL CONSTRAINT FK_Rev_Products REFERENCES dbo.Products(ProductID),
     CustomerID    INT NOT NULL CONSTRAINT FK_Rev_Customers REFERENCES dbo.Customers(CustomerID),
-    OrderDetailID INT NOT NULL CONSTRAINT UQ_Rev_OD UNIQUE
-                  CONSTRAINT FK_Rev_OD REFERENCES dbo.OrderDetails(OrderDetailID),
+    OrderDetailID INT NULL CONSTRAINT FK_Rev_OD REFERENCES dbo.OrderDetails(OrderDetailID),   -- code Java không dùng cột này
     Rating        TINYINT NOT NULL CONSTRAINT CK_Rev_Rating CHECK (Rating BETWEEN 1 AND 5),
     Comment       NVARCHAR(1000) NULL,
     IsVisible     BIT NOT NULL CONSTRAINT DF_Rev_Visible DEFAULT 1,
     CreatedAt     DATETIME2(0) NOT NULL CONSTRAINT DF_Rev_Created DEFAULT SYSDATETIME()
 );
 CREATE INDEX IX_Rev_Product ON dbo.Reviews(ProductID, CreatedAt DESC);
+-- Mỗi khách chỉ đánh giá 1 lần cho mỗi sản phẩm (khớp ReviewDAO.hasReviewed)
+CREATE UNIQUE INDEX UX_Rev_CustomerProduct ON dbo.Reviews(CustomerID, ProductID);
 GO
 
 /* =====================================================================
@@ -698,7 +700,7 @@ WHERE NOT EXISTS (SELECT 1 FROM dbo.Inventory i WHERE i.ProductID = p.ProductID)
 -- Phuong thuc thanh toan
 INSERT dbo.PaymentMethods(MethodCode,MethodName)
 SELECT v.MethodCode,v.MethodName
-FROM (VALUES ('CASH',N'Tiền mặt'),('TRANSFER',N'Chuyển khoản ngân hàng'),('QR',N'Thanh toán QR')) v(MethodCode,MethodName)
+FROM (VALUES ('CASH',N'Tiền mặt'),('QR',N'Thanh toán QR')) v(MethodCode,MethodName)
 WHERE NOT EXISTS(SELECT 1 FROM dbo.PaymentMethods p WHERE p.MethodCode=v.MethodCode);
 
 -- FAQ chatbot
@@ -744,81 +746,22 @@ UNION ALL SELECT N'Tồn kho',COUNT(*) FROM dbo.Inventory
 UNION ALL SELECT N'Phương thức thanh toán',COUNT(*) FROM dbo.PaymentMethods;
 GO
 /* =====================================================================
-   BỔ SUNG CSDL cho khớp Model Java (Branches, Suppliers, GoodsReceipts,
-   BranchInventory, cột BranchID...). Chạy lại nhiều lần vẫn an toàn.
-   Chạy SAU file ShopLinhKienMayTinh.sql.
+   BỔ SUNG CSDL cho khớp Model Java (Suppliers, GoodsReceipts, AuditLogs).
+   Hệ thống KHÔNG có chi nhánh: kho dùng chung cho cả shop (bảng Inventory).
+   Chạy lại nhiều lần vẫn an toàn. Chạy SAU phần tạo bảng và dữ liệu mẫu ở trên.
    ===================================================================== */
 USE ShopLinhKienMayTinh;
 GO
 
 -- 1. Vai trò Manager (AuthFilter có /manager)
 IF NOT EXISTS (SELECT 1 FROM dbo.Roles WHERE RoleCode='Manager')
-    INSERT dbo.Roles(RoleCode,RoleName,Description) VALUES ('Manager',N'Quản lý chi nhánh',N'Quản lý kho và nhân viên của chi nhánh');
+    INSERT dbo.Roles(RoleCode,RoleName,Description) VALUES ('Manager',N'Quản lý',N'Quản lý kho và nhân viên');
 GO
 
--- 2. Chi nhánh
-IF OBJECT_ID('dbo.Branches') IS NULL
-CREATE TABLE dbo.Branches (
-    BranchID      INT IDENTITY(1,1) CONSTRAINT PK_Branches PRIMARY KEY,
-    BranchName    NVARCHAR(150) NOT NULL,
-    Address       NVARCHAR(300) NOT NULL,
-    Phone         VARCHAR(20) NULL,
-    ManagerUserID INT NULL CONSTRAINT FK_Branch_Manager REFERENCES dbo.Users(UserID),
-    IsActive      BIT NOT NULL CONSTRAINT DF_Branch_Active DEFAULT 1,
-    CreatedAt     DATETIME2(0) NOT NULL CONSTRAINT DF_Branch_Created DEFAULT SYSDATETIME()
-);
-GO
-IF NOT EXISTS (SELECT 1 FROM dbo.Branches)
-    INSERT dbo.Branches(BranchName,Address,Phone) VALUES (N'CoreTech - Chi nhánh 1',N'Quận 1, TP.HCM','0281234567');
-GO
-
--- 3. Thêm cột BranchID vào các bảng Java đang dùng
-DECLARE @t TABLE(n SYSNAME);
-INSERT @t VALUES ('Users'),('Orders'),('StockMovements'),('AssemblyJobs'),('WarrantyRequests'),('Notifications');
-DECLARE @n SYSNAME;
-DECLARE c CURSOR FOR SELECT n FROM @t;
-OPEN c; FETCH NEXT FROM c INTO @n;
-WHILE @@FETCH_STATUS = 0
-BEGIN
-    IF COL_LENGTH('dbo.'+@n,'BranchID') IS NULL
-        EXEC('ALTER TABLE dbo.'+@n+' ADD BranchID INT NULL CONSTRAINT FK_'+@n+'_Branch REFERENCES dbo.Branches(BranchID)');
-    FETCH NEXT FROM c INTO @n;
-END
-CLOSE c; DEALLOCATE c;
-GO
-
--- 4. Gán dữ liệu cũ về chi nhánh đầu tiên (Admin và Customer giữ NULL)
-DECLARE @b INT = (SELECT MIN(BranchID) FROM dbo.Branches);
-UPDATE dbo.Orders           SET BranchID=@b WHERE BranchID IS NULL;
-UPDATE dbo.StockMovements   SET BranchID=@b WHERE BranchID IS NULL;
-UPDATE dbo.AssemblyJobs     SET BranchID=@b WHERE BranchID IS NULL;
-UPDATE dbo.WarrantyRequests SET BranchID=@b WHERE BranchID IS NULL;
-UPDATE u SET u.BranchID=@b FROM dbo.Users u JOIN dbo.Roles r ON r.RoleID=u.RoleID
-WHERE r.RoleCode IN ('Staff','Manager') AND u.BranchID IS NULL;
-GO
-
--- 5. Tồn kho theo chi nhánh (chuyển dữ liệu từ bảng Inventory cũ)
-IF OBJECT_ID('dbo.BranchInventory') IS NULL
-BEGIN
-    CREATE TABLE dbo.BranchInventory (
-        BranchID          INT NOT NULL CONSTRAINT FK_BI_Branch REFERENCES dbo.Branches(BranchID),
-        ProductID         INT NOT NULL CONSTRAINT FK_BI_Product REFERENCES dbo.Products(ProductID),
-        Quantity          INT NOT NULL CONSTRAINT DF_BI_Qty DEFAULT 0 CONSTRAINT CK_BI_Qty CHECK (Quantity >= 0),
-        LowStockThreshold INT NOT NULL CONSTRAINT DF_BI_Low DEFAULT 5 CONSTRAINT CK_BI_Low CHECK (LowStockThreshold >= 0),
-        IsHidden          BIT NOT NULL CONSTRAINT DF_BI_Hidden DEFAULT 0,
-        UpdatedAt         DATETIME2(0) NOT NULL CONSTRAINT DF_BI_Upd DEFAULT SYSDATETIME(),
-        CONSTRAINT PK_BranchInventory PRIMARY KEY (BranchID, ProductID)
-    );
-    EXEC('INSERT dbo.BranchInventory(BranchID,ProductID,Quantity,LowStockThreshold,IsHidden)
-          SELECT (SELECT MIN(BranchID) FROM dbo.Branches), ProductID, Quantity, LowStockThreshold, IsHidden FROM dbo.Inventory');
-END
-GO
-
--- 6. Nhà cung cấp
+-- 2. Nhà cung cấp
 IF OBJECT_ID('dbo.Suppliers') IS NULL
 CREATE TABLE dbo.Suppliers (
     SupplierID   INT IDENTITY(1,1) CONSTRAINT PK_Suppliers PRIMARY KEY,
-    BranchID     INT NULL CONSTRAINT FK_Sup_Branch REFERENCES dbo.Branches(BranchID),  -- NULL = dùng chung
     SupplierName NVARCHAR(150) NOT NULL,
     Address      NVARCHAR(300) NULL,
     Phone        VARCHAR(20) NULL,
@@ -833,12 +776,11 @@ IF NOT EXISTS (SELECT 1 FROM dbo.Suppliers)
     (N'Công ty CP Hoàng Hà',N'Quận Tân Bình, TP.HCM','0289876543','info@hoangha.local');
 GO
 
--- 7. Phiếu nhập hàng
+-- 3. Phiếu nhập hàng (cộng thẳng vào tồn kho dùng chung)
 IF OBJECT_ID('dbo.GoodsReceipts') IS NULL
 CREATE TABLE dbo.GoodsReceipts (
     ReceiptID    INT IDENTITY(1,1) CONSTRAINT PK_GoodsReceipts PRIMARY KEY,
     ReceiptCode  VARCHAR(30) NOT NULL CONSTRAINT UQ_GR_Code UNIQUE,
-    BranchID     INT NOT NULL CONSTRAINT FK_GR_Branch REFERENCES dbo.Branches(BranchID),
     SupplierID   INT NOT NULL CONSTRAINT FK_GR_Supplier REFERENCES dbo.Suppliers(SupplierID),
     CreatedBy    INT NOT NULL CONSTRAINT FK_GR_User REFERENCES dbo.Users(UserID),
     ReceiptDate  DATETIME2(0) NOT NULL CONSTRAINT DF_GR_Date DEFAULT SYSDATETIME(),
@@ -857,37 +799,7 @@ CREATE TABLE dbo.GoodsReceiptDetails (
 );
 GO
 
--- Nhật ký hệ thống (STT 32). Bỏ file này nếu bảng AuditLogs đã có sẵn trên máy.
-IF OBJECT_ID('dbo.AuditLogs') IS NULL
-CREATE TABLE dbo.AuditLogs (
-    AuditID    BIGINT IDENTITY(1,1) CONSTRAINT PK_AuditLogs PRIMARY KEY,
-    UserID     INT NULL CONSTRAINT FK_Audit_User REFERENCES dbo.Users(UserID),
-    Action     VARCHAR(30)  NOT NULL,      -- Create | Update | Delete | Login ...
-    EntityType VARCHAR(50)  NOT NULL,      -- GoodsReceipt, Product, ...
-    EntityID   VARCHAR(50)  NULL,
-    Detail     NVARCHAR(500) NULL,
-    CreatedAt  DATETIME2(0) NOT NULL CONSTRAINT DF_Audit_Created DEFAULT SYSDATETIME()
-);
-GO
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Audit_Created')
-    CREATE INDEX IX_Audit_Created ON dbo.AuditLogs(CreatedAt DESC);
-GO-- Nhật ký hệ thống (STT 32). Bỏ file này nếu bảng AuditLogs đã có sẵn trên máy.
-IF OBJECT_ID('dbo.AuditLogs') IS NULL
-CREATE TABLE dbo.AuditLogs (
-    AuditID    BIGINT IDENTITY(1,1) CONSTRAINT PK_AuditLogs PRIMARY KEY,
-    UserID     INT NULL CONSTRAINT FK_Audit_User REFERENCES dbo.Users(UserID),
-    Action     VARCHAR(30)  NOT NULL,      -- Create | Update | Delete | Login ...
-    EntityType VARCHAR(50)  NOT NULL,      -- GoodsReceipt, Product, ...
-    EntityID   VARCHAR(50)  NULL,
-    Detail     NVARCHAR(500) NULL,
-    CreatedAt  DATETIME2(0) NOT NULL CONSTRAINT DF_Audit_Created DEFAULT SYSDATETIME()
-);
-GO
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Audit_Created')
-    CREATE INDEX IX_Audit_Created ON dbo.AuditLogs(CreatedAt DESC);
-GO
-
--- Nhật ký hệ thống (STT 32). Bỏ file này nếu bảng AuditLogs đã có sẵn trên máy.
+-- 4. Nhật ký hệ thống (STT 32)
 IF OBJECT_ID('dbo.AuditLogs') IS NULL
 CREATE TABLE dbo.AuditLogs (
     AuditID    BIGINT IDENTITY(1,1) CONSTRAINT PK_AuditLogs PRIMARY KEY,
